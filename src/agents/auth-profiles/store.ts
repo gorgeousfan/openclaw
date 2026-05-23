@@ -433,6 +433,96 @@ function buildLocalAuthProfileStoreForSave(params: {
   return localStore;
 }
 
+function buildRuntimeAuthProfileStoreForSave(params: {
+  store: AuthProfileStore;
+  agentDir?: string;
+  options?: SaveAuthProfileStoreOptions;
+}): AuthProfileStore {
+  return buildLocalAuthProfileStoreForSave({
+    ...params,
+    options: {
+      ...params.options,
+      filterExternalAuthProfiles: false,
+    },
+  });
+}
+
+function preserveRuntimeExternalAuthProfilesForSave(params: {
+  runtimeStore: AuthProfileStore;
+  previousRuntimeStore: AuthProfileStore | undefined;
+  agentDir?: string;
+}): AuthProfileStore {
+  if (!params.previousRuntimeStore) {
+    return params.runtimeStore;
+  }
+
+  const previous = cloneAuthProfileStore(params.previousRuntimeStore);
+  let next: AuthProfileStore | undefined;
+  const preservedProfileIds = new Set<string>();
+
+  for (const [profileId, credential] of Object.entries(previous.profiles)) {
+    if (credential.type !== "oauth" || params.runtimeStore.profiles[profileId]) {
+      continue;
+    }
+    if (
+      shouldPersistExternalAuthProfile({
+        store: previous,
+        profileId,
+        credential,
+        agentDir: params.agentDir,
+      })
+    ) {
+      continue;
+    }
+
+    next ??= cloneAuthProfileStore(params.runtimeStore);
+    next.profiles[profileId] = credential;
+    preservedProfileIds.add(profileId);
+  }
+
+  if (!next) {
+    return params.runtimeStore;
+  }
+
+  if (previous.order) {
+    for (const [provider, profileIds] of Object.entries(previous.order)) {
+      const preservedOrder = profileIds.filter((profileId) => preservedProfileIds.has(profileId));
+      if (preservedOrder.length === 0) {
+        continue;
+      }
+      next.order ??= {};
+      const existing = next.order[provider] ?? [];
+      const existingIds = new Set(existing);
+      next.order[provider] = [
+        ...existing,
+        ...preservedOrder.filter((profileId) => !existingIds.has(profileId)),
+      ];
+    }
+  }
+
+  if (previous.lastGood) {
+    for (const [provider, profileId] of Object.entries(previous.lastGood)) {
+      if (!preservedProfileIds.has(profileId) || next.lastGood?.[provider]) {
+        continue;
+      }
+      next.lastGood ??= {};
+      next.lastGood[provider] = profileId;
+    }
+  }
+
+  if (previous.usageStats) {
+    for (const [profileId, usage] of Object.entries(previous.usageStats)) {
+      if (!preservedProfileIds.has(profileId) || next.usageStats?.[profileId]) {
+        continue;
+      }
+      next.usageStats ??= {};
+      next.usageStats[profileId] = usage;
+    }
+  }
+
+  return next;
+}
+
 export async function updateAuthProfileStoreWithLock(params: {
   agentDir?: string;
   saveOptions?: SaveAuthProfileStoreOptions;
@@ -766,6 +856,14 @@ export function saveAuthProfileStore(
     store: localStore,
   });
   if (hasRuntimeAuthProfileStoreSnapshot(agentDir)) {
-    setRuntimeAuthProfileStoreSnapshot(localStore, agentDir);
+    const previousRuntimeStore = getRuntimeAuthProfileStoreSnapshot(agentDir);
+    setRuntimeAuthProfileStoreSnapshot(
+      preserveRuntimeExternalAuthProfilesForSave({
+        runtimeStore: buildRuntimeAuthProfileStoreForSave({ store, agentDir, options }),
+        previousRuntimeStore,
+        agentDir,
+      }),
+      agentDir,
+    );
   }
 }

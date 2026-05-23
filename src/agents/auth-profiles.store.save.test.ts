@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveOAuthDir } from "../config/paths.js";
 import { legacyOAuthSidecarTestUtils } from "./auth-profiles/legacy-oauth-sidecar.js";
 import { resolveAuthStatePath, resolveAuthStorePath } from "./auth-profiles/paths.js";
@@ -14,9 +14,13 @@ import {
 } from "./auth-profiles/store.js";
 import type { AuthProfileStore } from "./auth-profiles/types.js";
 
+const externalAuthMocks = vi.hoisted(() => ({
+  shouldPersistExternalAuthProfile: vi.fn((_params?: { profileId?: string }) => true),
+}));
+
 vi.mock("./auth-profiles/external-auth.js", () => ({
   overlayExternalAuthProfiles: <T>(store: T) => store,
-  shouldPersistExternalAuthProfile: () => true,
+  shouldPersistExternalAuthProfile: externalAuthMocks.shouldPersistExternalAuthProfile,
   syncPersistedExternalCliAuthProfiles: <T>(store: T) => store,
 }));
 
@@ -35,6 +39,10 @@ function expectProfileFields(profile: unknown, expected: Record<string, unknown>
 }
 
 describe("saveAuthProfileStore", () => {
+  beforeEach(() => {
+    externalAuthMocks.shouldPersistExternalAuthProfile.mockReturnValue(true);
+  });
+
   it("strips plaintext when keyRef/tokenRef are present", async () => {
     const structuredCloneSpy = vi.spyOn(globalThis, "structuredClone");
     const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-auth-save-"));
@@ -392,6 +400,198 @@ describe("saveAuthProfileStore", () => {
         access: "access-2",
         refresh: "refresh-2",
       });
+    } finally {
+      clearRuntimeAuthProfileStoreSnapshots();
+      await fs.rm(agentDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps runtime-only external cli oauth profiles in active runtime snapshots", async () => {
+    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-auth-save-external-"));
+    const externalProfileId = "anthropic:claude-cli";
+    const localProfileId = "openai:default";
+    externalAuthMocks.shouldPersistExternalAuthProfile.mockImplementation(
+      (params?: { profileId?: string }) => params?.profileId !== externalProfileId,
+    );
+
+    try {
+      replaceRuntimeAuthProfileStoreSnapshots([
+        {
+          agentDir,
+          store: {
+            version: 1,
+            profiles: {
+              [externalProfileId]: {
+                type: "oauth",
+                provider: "anthropic",
+                access: "stale-external-access",
+                refresh: "stale-external-refresh",
+                expires: 1,
+              },
+            },
+          },
+        },
+      ]);
+
+      const runtimeStore: AuthProfileStore = {
+        version: 1,
+        profiles: {
+          [externalProfileId]: {
+            type: "oauth",
+            provider: "anthropic",
+            access: "external-access",
+            refresh: "external-refresh",
+            expires: 2,
+          },
+          [localProfileId]: {
+            type: "api_key",
+            provider: "openai",
+            key: "sk-local",
+          },
+        },
+        order: {
+          anthropic: [externalProfileId],
+          openai: [localProfileId],
+        },
+        lastGood: {
+          anthropic: externalProfileId,
+          openai: localProfileId,
+        },
+        usageStats: {
+          [externalProfileId]: {
+            lastUsed: 123,
+          },
+          [localProfileId]: {
+            lastUsed: 456,
+          },
+        },
+      };
+
+      saveAuthProfileStore(runtimeStore, agentDir);
+
+      const persisted = JSON.parse(await fs.readFile(resolveAuthStorePath(agentDir), "utf8")) as {
+        profiles: Record<string, unknown>;
+      };
+      expect(persisted.profiles[externalProfileId]).toBeUndefined();
+      expectProfileFields(persisted.profiles[localProfileId], {
+        type: "api_key",
+        provider: "openai",
+        key: "sk-local",
+      });
+
+      const persistedState = JSON.parse(
+        await fs.readFile(resolveAuthStatePath(agentDir), "utf8"),
+      ) as {
+        order?: Record<string, string[]>;
+        lastGood?: Record<string, string>;
+        usageStats?: Record<string, unknown>;
+      };
+      expect(persistedState.order?.anthropic).toBeUndefined();
+      expect(persistedState.lastGood?.anthropic).toBeUndefined();
+      expect(persistedState.usageStats?.[externalProfileId]).toBeUndefined();
+      expect(persistedState.order?.openai).toEqual([localProfileId]);
+
+      const runtime = ensureAuthProfileStore(agentDir);
+      expectProfileFields(runtime.profiles[externalProfileId], {
+        type: "oauth",
+        provider: "anthropic",
+        access: "external-access",
+        refresh: "external-refresh",
+      });
+      expect(runtime.order?.anthropic).toEqual([externalProfileId]);
+      expect(runtime.lastGood?.anthropic).toBe(externalProfileId);
+      expect(runtime.usageStats?.[externalProfileId]?.lastUsed).toBe(123);
+    } finally {
+      clearRuntimeAuthProfileStoreSnapshots();
+      await fs.rm(agentDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps runtime-only external cli oauth profiles when disk-only saves omit them", async () => {
+    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-auth-save-external-local-"));
+    const externalProfileId = "anthropic:claude-cli";
+    const localProfileId = "openai:default";
+    externalAuthMocks.shouldPersistExternalAuthProfile.mockImplementation(
+      (params?: { profileId?: string }) => params?.profileId !== externalProfileId,
+    );
+
+    try {
+      replaceRuntimeAuthProfileStoreSnapshots([
+        {
+          agentDir,
+          store: {
+            version: 1,
+            profiles: {
+              [externalProfileId]: {
+                type: "oauth",
+                provider: "anthropic",
+                access: "external-access",
+                refresh: "external-refresh",
+                expires: 2,
+              },
+            },
+            order: {
+              anthropic: [externalProfileId],
+            },
+            lastGood: {
+              anthropic: externalProfileId,
+            },
+            usageStats: {
+              [externalProfileId]: {
+                lastUsed: 123,
+              },
+            },
+          },
+        },
+      ]);
+
+      saveAuthProfileStore(
+        {
+          version: 1,
+          profiles: {
+            [localProfileId]: {
+              type: "api_key",
+              provider: "openai",
+              key: "sk-local",
+            },
+          },
+          order: {
+            openai: [localProfileId],
+          },
+          lastGood: {
+            openai: localProfileId,
+          },
+        },
+        agentDir,
+      );
+
+      const persisted = JSON.parse(await fs.readFile(resolveAuthStorePath(agentDir), "utf8")) as {
+        profiles: Record<string, unknown>;
+      };
+      expect(persisted.profiles[externalProfileId]).toBeUndefined();
+      expectProfileFields(persisted.profiles[localProfileId], {
+        type: "api_key",
+        provider: "openai",
+        key: "sk-local",
+      });
+
+      const runtime = ensureAuthProfileStore(agentDir);
+      expectProfileFields(runtime.profiles[externalProfileId], {
+        type: "oauth",
+        provider: "anthropic",
+        access: "external-access",
+        refresh: "external-refresh",
+      });
+      expectProfileFields(runtime.profiles[localProfileId], {
+        type: "api_key",
+        provider: "openai",
+        key: "sk-local",
+      });
+      expect(runtime.order?.anthropic).toEqual([externalProfileId]);
+      expect(runtime.order?.openai).toEqual([localProfileId]);
+      expect(runtime.lastGood?.anthropic).toBe(externalProfileId);
+      expect(runtime.lastGood?.openai).toBe(localProfileId);
+      expect(runtime.usageStats?.[externalProfileId]?.lastUsed).toBe(123);
     } finally {
       clearRuntimeAuthProfileStoreSnapshots();
       await fs.rm(agentDir, { recursive: true, force: true });
